@@ -15,12 +15,15 @@ import io.github.eslamasabry.oc.core.common.Failure
 import io.github.eslamasabry.oc.core.common.FeatureId
 import io.github.eslamasabry.oc.core.common.NetworkWhy
 import io.github.eslamasabry.oc.core.common.Outcome
+import io.github.eslamasabry.oc.core.common.Redacted
+import io.github.eslamasabry.oc.core.common.label
 import io.github.eslamasabry.oc.core.common.ids.ConversationRef
 import io.github.eslamasabry.oc.core.common.ids.ProfileId
 import io.github.eslamasabry.oc.core.domain.ImportableConversation
 import io.github.eslamasabry.oc.core.domain.ImportableConversations
 import io.github.eslamasabry.oc.core.model.ModelDisplayName
 import io.github.eslamasabry.oc.core.model.ModelRef
+import io.github.eslamasabry.oc.core.security.Redactor
 import io.github.eslamasabry.oc.engine.agents.AgentId
 import io.github.eslamasabry.oc.engine.agents.catalog.AgentCatalog
 import io.github.eslamasabry.oc.engine.agents.selection.AgentSelection
@@ -33,6 +36,7 @@ import io.github.eslamasabry.oc.ui.routes.NewChatOutcome
 import io.github.eslamasabry.oc.ui.routes.NewChatReports
 import io.github.eslamasabry.oc.ui.routes.ProjectsRoute
 import io.github.eslamasabry.oc.ui.routes.ServersRoute
+import kotlin.concurrent.Volatile
 import kotlin.time.Clock
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -630,6 +634,12 @@ public object PhoneStartRules {
         }
 }
 
+/** Which Claude import step failed: reading the list or importing one conversation. */
+public enum class ClaudeImportFailureStep(internal val tag: String) {
+    List("import-list"),
+    Import("import-conversation"),
+}
+
 public data class NewConversationUi(
     val servers: List<NewConversationServer> = emptyList(),
     /** False while the saved connections are still being read: an empty [servers] is then not "no server". */
@@ -655,6 +665,10 @@ public data class NewConversationUi(
     val importsReadAtMs: Long = 0,
     val importBusy: Boolean = false,
     val importFailed: Boolean = false,
+    /** Which step failed when [importFailed] is true: reading the list or importing one conversation. */
+    val importFailureStep: ClaudeImportFailureStep? = null,
+    /** Why the last import read or import failed, for Details only. */
+    val importFailure: Failure? = null,
     val draftFailed: Boolean = false,
     val attempted: Boolean = false,
     val creationUnconfirmed: Boolean = false,
@@ -716,6 +730,20 @@ public data class NewConversationUi(
     /** A separate copy is OpenCode only: a phone agent hides it (Flutter `_start`). */
     val canCopy: Boolean
         get() = phoneAgent == null && setup?.projects?.any { it.directory == directory && it.separateCopy } == true
+
+    /** Which Claude import step failed, defaulting to list read when no rows are loaded. */
+    val resolvedImportFailureStep: ClaudeImportFailureStep
+        get() =
+            importFailureStep
+                ?: if (imports == null) ClaudeImportFailureStep.List else ClaudeImportFailureStep.Import
+
+    /** Whether the import page has no usable rows to keep and shows its full-page load failure. */
+    val importLoadFailedFullPage: Boolean
+        get() {
+            if (!importFailed || importBusy) return false
+            return imports == null ||
+                (imports.items.isEmpty() && resolvedImportFailureStep == ClaudeImportFailureStep.List)
+        }
 
     /** The chosen phone agent's name (its row while offered, else the catalog's). */
     /** Issue 147: the chosen folder in phone storage is not ready for the side that will work in it; Start waits. */
@@ -847,6 +875,12 @@ public interface NewConversationActions {
 
     public fun shown() {}
 
+    /**
+     * Big screens: this page rests beside the conversation list (not on the back stack). It is on screen though the
+     * navigator's top is the list, so what it opens opens beside the list.
+     */
+    public fun restingBeside(resting: Boolean): Unit = Unit
+
     public fun back()
 
     public fun agents() {}
@@ -953,6 +987,9 @@ public class NewConversationViewModel(
     kept: Set<ImportsLastKnown> = emptySet(),
 ) : ViewModel(), NewConversationActions {
     private val importShelf = kept.firstOrNull()
+
+    /** Big screens: resting beside the conversation list (the screen says so; see [restingBeside]). */
+    private var besideList = false
     private val mutable =
         MutableStateFlow(
             if (route.initialText.isEmpty()) NewConversationUi()
@@ -962,6 +999,9 @@ public class NewConversationViewModel(
     private var reported = false
     public val state: StateFlow<NewConversationUi> = mutable.asStateFlow()
     private val edits = Mutex()
+
+    /** The keys typed so far: only the newest key's save writes the draft (#170). */
+    @Volatile private var typedKeys = 0L
     private var generation = 0
     private var attempt: NewConversationAttempt? = null
 
@@ -1004,6 +1044,13 @@ public class NewConversationViewModel(
 
     /** [ChatsRoute.New.phoneAgent] is applied once, on the first setup that offers it. */
     private var wantedApplied = false
+
+    override fun restingBeside(resting: Boolean) {
+        besideList = resting
+    }
+
+    /** This page is what the person sees: on top of the stack, or resting beside the conversation list. */
+    private fun shownHere(): Boolean = nav.top.value == route || besideList
 
     override fun shown() {
         // Back from Android's All files access page: the Phone storage row says what the person answered.
@@ -1048,6 +1095,7 @@ public class NewConversationViewModel(
         if (shown.busy && shown.openingChat) return nav.back()
         if (shown.busy) return
         mutable.update { it.copy(busy = true) }
+        ++typedKeys
         viewModelScope.launch {
             val saved = edits.withLock { host.saveDraft(profile, shown.directory, shown.text) }
             mutable.update { it.copy(busy = false, draftFailed = saved is Outcome.Failed) }
@@ -1367,7 +1415,7 @@ public class NewConversationViewModel(
             val profile = startProfile(shown) ?: return@launch
             val current = host.review(profile, shown.directory)
             if (current is Outcome.Ok && current.value == ref) {
-                if (nav.top.value == route) nav.back()
+                if (shownHere()) nav.back()
                 nav.openChat(ref)
             } else mutable.update { it.copy(reviewConversation = null) }
         }
@@ -1409,7 +1457,7 @@ public class NewConversationViewModel(
                                 textRevision = if (made != null) it.textRevision + 1 else it.textRevision,
                             )
                         }
-                        if (made != null && nav.top.value == route) {
+                        if (made != null && shownHere()) {
                             nav.back()
                             nav.openChat(made)
                         }
@@ -1483,15 +1531,21 @@ public class NewConversationViewModel(
         val current = mutable.value
         val profile = current.profile ?: return
         if (current.setup == null) return
+        // #170: one save for a run of keys, not one per key. A draft is written whole on every save, and with a long
+        // one the queued saves held the model and agent choices, Start, Back and a project change behind them.
+        val key = ++typedKeys
         viewModelScope.launch {
             edits.withLock {
-                val saved = host.saveDraft(profile, current.directory, text)
-                if (
-                    mutable.value.profile == profile &&
-                        mutable.value.directory == current.directory &&
-                        mutable.value.text == text
-                )
-                    mutable.update { it.copy(draftFailed = saved is Outcome.Failed) }
+                // A newer key is waiting behind this one: its save carries these words too.
+                if (key == typedKeys) {
+                    val saved = host.saveDraft(profile, current.directory, text)
+                    if (
+                        mutable.value.profile == profile &&
+                            mutable.value.directory == current.directory &&
+                            mutable.value.text == text
+                    )
+                        mutable.update { it.copy(draftFailed = saved is Outcome.Failed) }
+                }
             }
         }
     }
@@ -1984,6 +2038,8 @@ public class NewConversationViewModel(
             it.copy(
                 importBusy = first == null,
                 importFailed = false,
+                importFailureStep = null,
+                importFailure = null,
                 imports = first?.toImports(),
                 importsReadAtMs = first?.readAtMs ?: it.importsReadAtMs,
             )
@@ -2003,8 +2059,7 @@ public class NewConversationViewModel(
                     mutable.update { it.copy(importBusy = false, imports = result.value, importsReadAtMs = at) }
                     importShelf?.keep(profile, directory, KeptImports.of(result.value, at))
                 }
-                is Outcome.Failed ->
-                    mutable.update { it.copy(importBusy = false, importFailed = true) }
+                is Outcome.Failed -> importFailed(ClaudeImportFailureStep.List, result.failure)
             }
         }
     }
@@ -2014,19 +2069,29 @@ public class NewConversationViewModel(
         val profile = shown.profile ?: return
         val directory = shown.directory ?: return
         if (shown.importBusy) return
-        mutable.update { it.copy(importBusy = true, importFailed = false) }
+        mutable.update {
+            it.copy(importBusy = true, importFailed = false, importFailureStep = null, importFailure = null)
+        }
         viewModelScope.launch {
             when (val result = host.import(profile, directory, conversation)) {
                 is Outcome.Ok -> {
-                    if (nav.top.value == route) nav.back()
+                    if (shownHere()) nav.back()
                     nav.openChat(result.value)
                 }
-                is Outcome.Failed ->
-                    mutable.update { it.copy(importBusy = false, importFailed = true) }
+                is Outcome.Failed -> importFailed(ClaudeImportFailureStep.Import, result.failure)
             }
         }
     }
 
+    private fun importFailed(step: ClaudeImportFailureStep, failure: Failure) =
+        mutable.update {
+            it.copy(
+                importBusy = false,
+                importFailed = true,
+                importFailureStep = step,
+                importFailure = failure,
+            )
+        }
 
     override fun repair() {
         val shown = mutable.value
@@ -2097,6 +2162,7 @@ public class NewConversationViewModel(
             // The separate-copy readiness review remains explicit. Save the exact first
             // prompt and choices before handing it to that owner, just as for ordinary Start.
             mutable.update { it.copy(busy = true, failure = null) }
+            ++typedKeys
             viewModelScope.launch {
                 val saved = edits.withLock {
                     when (val draft = host.saveDraft(profile, directory, shown.text)) {
@@ -2124,6 +2190,7 @@ public class NewConversationViewModel(
         mutable.update {
             it.copy(busy = true, openingChat = true, failure = null, attempted = true)
         }
+        ++typedKeys
         viewModelScope.launch {
             // Issue 147: checked again from the side that will work in the folder, right before the first message.
             val reach = host.phoneFolder(profile, shown.phoneAgent, directory)
@@ -2166,7 +2233,7 @@ public class NewConversationViewModel(
                                         shown.separateCopy,
                                         attempt,
                                         onStarted = { ref ->
-                                            if (nav.top.value == route) {
+                                            if (shownHere()) {
                                                 // Keep this entry's ViewModel alive until the
                                                 // receipt settles, while the real chat owns the
                                                 // composer and the engine's pending bubble.
@@ -2189,6 +2256,7 @@ public class NewConversationViewModel(
                 }
             }
             attempt = result
+            if (result.dispatched) edits.withLock { forgetSentDraft(target, directory, shown.text) }
             // The words are the phone agent's conversation now: the server's own draft for this folder is spent.
             if (target != profile && result.ref != null)
                 edits.withLock { host.saveDraft(profile, directory, "") }
@@ -2203,7 +2271,7 @@ public class NewConversationViewModel(
             if (!unopenedPhoneStart && (result.dispatched || result.deliveryUnconfirmed) && result.ref != null) {
                 // Once the session exists, its chat owns the receipt and always has an editor.
                 // An uncertain send must not strand the person on the chip-only starting frame.
-                if (openedConversation == null && nav.top.value == route) {
+                if (openedConversation == null && shownHere()) {
                     nav.back()
                     nav.openChat(result.ref)
                 }
@@ -2240,6 +2308,16 @@ public class NewConversationViewModel(
                     )
                 }
         }
+    }
+
+    /**
+     * #170: a delivered first message is never the next New conversation's words. The host clears its draft only as a
+     * best effort, and where it stayed the next New conversation opened with the sent words in its box. Only those
+     * words go: a newer draft for the project (another New conversation's) stays.
+     */
+    private suspend fun forgetSentDraft(profile: ProfileId, directory: String, sent: String) {
+        val stored = host.draft(profile, directory) as? Outcome.Ok ?: return
+        if (stored.value.isNotEmpty() && stored.value.trim() == sent.trim()) host.saveDraft(profile, directory, "")
     }
 
     /**
@@ -2294,3 +2372,10 @@ public fun projectPlace(directory: String): String? {
         else -> "…/" + parents.takeLast(2).joinToString("/")
     }
 }
+
+/** Why the step failed, redacted for Details; a failure without words still leaves its step and kind to copy. */
+internal fun importFailureDetails(step: ClaudeImportFailureStep, failure: Failure?): Redacted =
+    Redactor().details(
+        listOfNotNull(step.tag, failure?.label(), failure?.details?.text?.takeIf { it.isNotBlank() })
+            .joinToString("\n")
+    )

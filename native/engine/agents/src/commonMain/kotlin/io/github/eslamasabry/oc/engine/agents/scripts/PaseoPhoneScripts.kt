@@ -27,22 +27,22 @@ public class PaseoPinUnavailable : IllegalArgumentException("The agent host inst
  * byte-faithful except the gzip bytes of the embedded lock, which come from [PaseoLockCodec].
  */
 public object PaseoPhoneScripts {
-    public const val VERSION: String = "0.17.3"
-    public const val NODE_VERSION: String = "v24.22.3"
-    public const val NODE_ARM64_SHA256: String = "261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8"
-    public const val NODE_X64_SHA256: String = "061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2"
+    public const val VERSION: String = "0.18.2"
+    public const val NODE_VERSION: String = "v24.23.0"
+    public const val NODE_ARM64_SHA256: String = "bf65da170e4379961830989f2ae8e56cc537797ff836568da955ea66a267a7fd"
+    public const val NODE_X64_SHA256: String = "87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a"
     public const val PACKAGE_LOCK_ASSET: String = "assets/agents/paseo-package-lock.json"
-    public const val PACKAGE_LOCK_SHA256: String = "5fcd5dc3354c0b6ac915876597704e716eb5b9c32ba7ba3540fa6ef8821ca8cc"
-    public const val INSTALL_DIRECTORY: String = "/home/oc/.local/share/oc-paseo/$VERSION-5fcd5dc3354c"
+    public const val PACKAGE_LOCK_SHA256: String = "fd95c1de6d26363a6d858b37462bd3f32f799c6deb1baf21eb90397e27371618"
+    public const val INSTALL_DIRECTORY: String = "/home/oc/.local/share/oc-paseo/$VERSION-fd95c1de6d26"
 
-    // Registry artifact https://registry.npmjs.org/@getpaseo/cli/-/cli-0.17.3.tgz, checked against the lock's SRI.
+    // Registry artifact https://registry.npmjs.org/@getpaseo/cli/-/cli-0.18.2.tgz, checked against the lock's SRI.
     public const val CLI_RELATIVE_PATH: String = "node_modules/@getpaseo/cli/bin/paseo"
     public const val CLI_SHA256: String = "2b761f40e5a6416e4aaa733f38a47d5a4639b42cc1f88fc060256d2c4ed8cf94"
     public const val PAYLOAD_RELATIVE_PATH: String = "node_modules/@getpaseo/cli/dist/index.js"
-    public const val PAYLOAD_SHA256: String = "8620d03c3e7e6776c3bfc4d22a8875f92209a563612fe7cda63dea7512f83c09"
+    public const val PAYLOAD_SHA256: String = "5b619afde7354a76582b5fb969e346e88d49cc13a602b9a7e5812781665693cc"
 
     // SHA256 of the sorted sha256sum manifest for every regular bin/dist file, paths relative to the npm prefix.
-    public const val CODE_TREE_SHA256: String = "dad765506bf0a72bffc5219157a8f89e994f177714eed1a5d5c96d51d039a669"
+    public const val CODE_TREE_SHA256: String = "b07b287e2ce058586ea652c3b1759bad7c269bfbe612e7ee778cd2043aa7f5d5"
 
     private const val PACKAGE_JSON = """{
   "name": "oc-phone-agent-host",
@@ -129,6 +129,10 @@ oc_node_prune() {
 }
 """
 
+    private val NODE_PRUNE_LEFTOVERS: String =
+        """oc_prune_stale /home/oc/.local 'node-$NODE_VERSION' 'node-v[0-9]+\.[0-9]+\.[0-9]+' /home/oc/.local/bin/node
+oc_prune_node_parts /home/oc/.cache/oc-setup 'node-$NODE_VERSION-'"""
+
     /**
      * The Node.js the agent host runs on, downloaded per ABI against its pin. Each version lives in its OWN folder
      * (`/home/oc/.local/node-<version>`) beside the old one and is proven there. `/home/oc/.local/node` (the name
@@ -149,6 +153,7 @@ node_part=/home/oc/.cache/oc-setup/node-$NODE_VERSION-linux-${D}node_arch.tar.gz
 mkdir -p /home/oc/.local/bin /home/oc/.cache/oc-setup
 [ ! -L /home/oc/.local ] || exit 1
 ${ScriptPrune.FUNCTION}
+${ScriptPrune.LEFTOVERS}
 $NODE_HEAL
 $NODE_GUARDS
 node_link_new="${D}node_dir.link.${D}${D}"
@@ -206,18 +211,21 @@ for node_tool in node npm npx; do
 done
 # The new Node answered through the node name: only now do older Node folders go.
 oc_node_prune
+$NODE_PRUNE_LEFTOVERS
 rm -f "${D}node_part"
 oc_version '$NODE_VERSION'
 """
 
     public val nodeCheck: String = """set -eu
 ${ScriptPrune.FUNCTION}
+${ScriptPrune.LEFTOVERS}
 $NODE_HEAL
 $NODE_GUARDS
 oc_node_heal
 [ "${D}(/home/oc/.local/node/bin/node --version)" = '$NODE_VERSION' ]
 # Old Node folders that an earlier install had to keep (something still ran on them) go here, once nothing does.
 oc_node_prune
+$NODE_PRUNE_LEFTOVERS
 printf '%s\n' '$NODE_VERSION'
 """
 
@@ -358,6 +366,7 @@ oc_version '$VERSION'
     public val check: String = """set -eu
 ${SetupPrelude.COMPONENT_UPDATE_PRELUDE}
 ${ScriptPrune.FUNCTION}
+${ScriptPrune.LEFTOVERS}
 $NODE_GUARDS
 host_dir=$INSTALL_DIRECTORY
 oc_update_recover "${D}host_dir"
@@ -391,6 +400,10 @@ grep -q -- '--home' "${D}probe_dir/launch-check.log"
   /home/oc/.local/bin/paseo --version 2>/dev/null)" = '$VERSION' ]
 # Older helper trees that an earlier install had to keep (the old helper still ran) go here, once it does not.
 oc_paseo_prune
+if oc_no_old_node; then
+  oc_prune_stale /home/oc/.local/share/oc-paseo '${INSTALL_DIRECTORY.substringAfterLast('/')}' \
+    '[0-9]+\.[0-9]+\.[0-9]+-[0-9a-f]{12}' /home/oc/.local/bin/paseo
+fi
 printf '%s\n' '$VERSION'
 """
 }

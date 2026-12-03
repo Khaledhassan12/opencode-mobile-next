@@ -11,17 +11,24 @@ import kotlinx.collections.immutable.persistentSetOf
  */
 public object PaseoTestedVersions {
     /**
-     * Daemon versions. 0.17.3 is the version the phone installs (proven on the owner's phone on 2026-11-23 with build
-     * 10139, so the pins file's tested list holds it too); 0.16.1 and older tested ones stay listed
-     * (plan 04 §8 "phone pin").
+     * Daemon versions. 0.18.2 is the version the phone installs; 0.17.3 (proven on the owner's phone on 2026-11-23
+     * with build 10139) and older tested ones stay listed (plan 04 §8 "phone pin").
      */
-    public val paseo: ImmutableSet<String> = persistentSetOf("0.9.2", "0.11.2", "0.12.0", "0.13.2", "0.14.0", "0.15.3", "0.15.4", "0.16.1", "0.17.3")
+    public val paseo: ImmutableSet<String> = persistentSetOf(
+        "0.9.2", "0.11.2", "0.12.0", "0.13.2", "0.14.0", "0.15.3", "0.15.4", "0.16.1", "0.17.3", "0.18.2",
+    )
 
     /** The daemon version the phone helper installs. */
-    public const val PHONE_PIN: String = "0.17.3"
+    public const val PHONE_PIN: String = "0.18.2"
 
-    /** Claude Code builds. 2.1.327 is the current pin; 2.1.325, 2.1.321, 2.1.319, 2.1.316, 2.1.294 (the 0.11.2 pin) and 2.1.283 stay accepted. */
-    public val claudeCode: ImmutableSet<String> = persistentSetOf("2.1.283", "2.1.294", "2.1.316", "2.1.319", "2.1.321", "2.1.325", "2.1.327")
+    /**
+     * Claude Code builds. 2.1.333 is the current pin, listed on the project lead's decision of 2026-12-01 before a
+     * device proof; 2.1.330 was proven on a phone on 2026-11-21; 2.1.327, 2.1.325, 2.1.321, 2.1.319, 2.1.316, 2.1.294
+     * (the 0.11.2 pin) and 2.1.283 stay accepted.
+     */
+    public val claudeCode: ImmutableSet<String> = persistentSetOf(
+        "2.1.283", "2.1.294", "2.1.316", "2.1.319", "2.1.321", "2.1.325", "2.1.327", "2.1.330", "2.1.333",
+    )
 
     /** Whether [version] (the number the daemon reported) is a tested release. */
     public fun paseoSupports(version: String?): Boolean = version != null && version in paseo

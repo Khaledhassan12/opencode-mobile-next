@@ -579,17 +579,22 @@ internal fun OpeningStatus(opening: ChatsOpeningUi, actions: ChatsActions, block
             when {
                 opening.phoneOff -> stringResource(Res.string.phoneStoppedByYou)
                 words != null -> words.title
-                else -> stringResource(Res.string.homeOpeningFailed, openingNameShown(opening))
+                else -> stringResource(Res.string.homeOpeningFailed, openingErrorNameShown(opening))
             },
         // After a tap on New conversation the card also says that nothing was started, so there is one card, not two.
         body =
             when {
                 opening.phoneOff -> null
-                blocked -> stringResource(Res.string.homeNewBlockedBody, openingNameShown(opening))
+                blocked -> stringResource(Res.string.homeNewBlockedBody, openingErrorNameShown(opening))
                 words != null -> words.body
                 else -> stringResource(Res.string.homeOpeningFailedBody)
             },
         failure = if (opening.phoneOff) null else opening.failure,
+        // B-555: the checks are the card's own start-aligned list, and its quiet actions sit on Try again's middle.
+        // The card that says a New conversation tap started nothing keeps only that sentence.
+        checks = if (blocked) emptyList() else words?.checks.orEmpty(),
+        checksTitle = stringResource(Res.string.e7SetupWhatToCheck),
+        tertiaryCentred = true,
         primary =
             if (opening.phase == ChatsOpeningPhase.Failed)
                 if (opening.phoneOff)
@@ -652,7 +657,7 @@ internal fun NewConversationBlocked(opening: ChatsOpeningUi, actions: ChatsActio
     KitNotice(
         message =
             if (waiting) stringResource(Res.string.homeNewWaitingOpening, openingNameShown(opening))
-            else stringResource(Res.string.homeNewBlockedOpening, openingNameShown(opening)),
+            else stringResource(Res.string.homeNewBlockedOpening, openingErrorNameShown(opening)),
         tone = StatusTone.Neutral,
         dismiss =
             if (waiting) KitLineAction(stringResource(Res.string.homeNewWaitingCancel), actions::dismissNewBlocked)

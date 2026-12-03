@@ -1,5 +1,7 @@
 package io.github.eslamasabry.oc.engine.runtime.install
 
+import io.github.eslamasabry.oc.engine.runtime.history.HistoryCopyScripts
+
 /**
  * Port of lib/builtin/setup/components.dart (`OpenCodeAsset`, `OpenCodePins`, `OpenCodeInstallFailure`,
  * `SetupScripts.openCodeNativeInstall` / `openCodeNativeCheck`) and the OpenCode row of `setupComponents`: the in-app
@@ -14,14 +16,14 @@ public data class OpenCodeAssets(val arm64: OpenCodeAsset, val x64: OpenCodeAsse
 public object OpenCodePins {
     public val v2Arm64: OpenCodeAsset =
         OpenCodeAsset(
-            url = "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-2.3.2.tgz",
-            sha256 = "91a937129efdae8eb8c0c5018ae533f9f35117f26ffd9a4d1f7a5f9da1e69306",
+            url = "https://registry.npmjs.org/@opencode/cli-linux-arm64/-/cli-linux-arm64-2.4.3.tgz",
+            sha256 = "b6310e052c3403902f637f4a56890afe4e7d570fe131f153b198006d711741a3",
             member = "package/bin/opencode",
         )
     public val v2X64: OpenCodeAsset =
         OpenCodeAsset(
-            url = "https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-2.3.2.tgz",
-            sha256 = "e567dcdb1310dcae4e442077e0d508e10a80c1b996131a04dc9b978cdd26e5cd",
+            url = "https://registry.npmjs.org/@opencode/cli-linux-x64-baseline/-/cli-linux-x64-baseline-2.4.3.tgz",
+            sha256 = "802cd5f4e1a974380b3cb2fa6c2f087374fd1f0ec971891ab694d45389ba7ae0",
             member = "package/bin/opencode",
         )
 
@@ -117,6 +119,56 @@ public object OpenCodeInstallScripts {
             "installed=${'$'}{installed##* v}\n" +
             "[ \"${'$'}installed\" = '$chosen' ]\n" +
             "echo \"${'$'}installed\"\n"
+    }
+
+    /**
+     * A newer OpenCode migrates its database on its first start. Before another version than the installed one is
+     * activated, the database and its write-ahead log are kept once as `opencode.db.pre-upgrade` (and `-wal`), the old
+     * version beside them in `.version`: one copy, replaced only by an update from another version, never made by a
+     * normal start or a reinstall. A server may still write, so a copy counts only when both files still equal it.
+     * A copy that cannot be made (64 MB must stay free) is said in the log and never stops the update.
+     */
+    private fun dataBackup(chosen: String, root: String): String {
+        val d = "$"
+        return """oc_backup_data() (
+  umask 077
+  oc_db='$root${HistoryCopyScripts.OC2_DATA_DIR}/opencode.db'
+  [ -f "${d}oc_db" ] && [ ! -L "${d}oc_db" ] || exit 0
+  oc_old=${d}("${d}oc_link" --version 2>/dev/null | tail -n 1) || oc_old=
+  oc_old=${d}{oc_old##* v}
+  case "${d}oc_old" in ''|*[!A-Za-z0-9._+-]*) oc_old=unknown ;; esac
+  [ "${d}oc_old" != '$chosen' ] || exit 0
+  oc_copy="${d}oc_db.pre-upgrade"
+  if [ -f "${d}oc_copy" ] && [ "${d}(cat "${d}oc_copy.version" 2>/dev/null)" = "${d}oc_old" ]; then exit 0; fi
+  oc_tmp="${d}oc_copy.tmp"
+  trap 'rm -f "${d}oc_tmp" "${d}oc_tmp-wal" "${d}oc_tmp.version"' EXIT
+  oc_need=${d}(du -ck "${d}oc_db" "${d}oc_db-wal" 2>/dev/null | tail -n 1 | cut -f 1)
+  oc_free=${d}(df -Pk "${d}(dirname "${d}oc_db")" 2>/dev/null | tail -n 1 | tr -s ' ' | cut -d ' ' -f 4)
+  [ "${d}oc_free" -ge "${d}((oc_need + 65536))" ] 2>/dev/null || exit 1
+  oc_whole=
+  for oc_try in 1 2 3; do
+    rm -f "${d}oc_tmp" "${d}oc_tmp-wal"
+    cp "${d}oc_db" "${d}oc_tmp" 2>/dev/null || exit 1
+    if [ -f "${d}oc_db-wal" ]; then cp "${d}oc_db-wal" "${d}oc_tmp-wal" 2>/dev/null || continue; fi
+    cmp -s "${d}oc_db" "${d}oc_tmp" || continue
+    if [ -f "${d}oc_db-wal" ]; then
+      cmp -s "${d}oc_db-wal" "${d}oc_tmp-wal" || continue
+    elif [ -e "${d}oc_tmp-wal" ]; then
+      continue
+    fi
+    oc_whole=1
+    break
+  done
+  [ -n "${d}oc_whole" ] || exit 1
+  sync -f "${d}oc_tmp" 2>/dev/null || true
+  # The version is written last: without it the next update makes the copy again.
+  printf '%s\n' "${d}oc_old" > "${d}oc_tmp.version" && rm -f "${d}oc_copy.version" "${d}oc_copy-wal" &&
+    mv -T "${d}oc_tmp" "${d}oc_copy" 2>/dev/null || exit 1
+  if [ -f "${d}oc_tmp-wal" ]; then mv -T "${d}oc_tmp-wal" "${d}oc_copy-wal" || exit 1; fi
+  mv -T "${d}oc_tmp.version" "${d}oc_copy.version" || exit 1
+)
+oc_backup_data || echo "[oc] OpenCode's data could not be copied before the update"
+"""
     }
 
     /**
@@ -241,7 +293,7 @@ if [ -z "${d}oc_started" ]; then
   oc_fail "${OpenCodeInstallFailure.NoStart.line}"
 fi
 rm -rf "${d}oc_probe"
-mkdir -p "$root/usr/local/bin"
+${dataBackup(chosen, root)}mkdir -p "$root/usr/local/bin"
 rm -f "${d}oc_link_new"
 ln -s "${d}oc_dir/bin/$command" "${d}oc_link_new"
 oc_activation_failed() {

@@ -64,6 +64,7 @@ import io.github.eslamasabry.oc.feature.chat.presentation.LiveTurnUi
 import io.github.eslamasabry.oc.feature.chat.presentation.LongTable
 import io.github.eslamasabry.oc.feature.chat.presentation.ReceiptCheckResult
 import io.github.eslamasabry.oc.feature.chat.presentation.ReceiptCheckUi
+import io.github.eslamasabry.oc.feature.chat.presentation.ReplyBlock
 import io.github.eslamasabry.oc.feature.chat.presentation.ReplyFailureKind
 import io.github.eslamasabry.oc.feature.chat.presentation.TranscriptDisplayChoices
 import io.github.eslamasabry.oc.engine.transcript.ledger.TurnWork
@@ -122,6 +123,8 @@ import io.github.eslamasabry.oc.ui.words.res.firstReplyAskYes
 import io.github.eslamasabry.oc.ui.words.res.kitReportProblem
 import io.github.eslamasabry.oc.ui.words.res.kitTourSkip
 import io.github.eslamasabry.oc.ui.kit.KitButtonRole
+import io.github.eslamasabry.oc.feature.chat.demo.ui.DemoOwnReplyActions
+import io.github.eslamasabry.oc.feature.chat.demo.ui.LocalDemoOwnReply
 import io.github.eslamasabry.oc.ui.kit.foundation.KitTappable
 import io.github.eslamasabry.oc.ui.kit.foundation.KitLineAction
 import io.github.eslamasabry.oc.ui.kit.state.KitNotice
@@ -167,6 +170,12 @@ import io.github.eslamasabry.oc.ui.kitchat.transcript.KitTranscriptList
 import io.github.eslamasabry.oc.ui.kitchat.transcript.KitTranscriptDockLive
 import io.github.eslamasabry.oc.ui.kitchat.transcript.TranscriptListState
 import io.github.eslamasabry.oc.ui.words.res.Res
+import io.github.eslamasabry.oc.ui.words.res.agentErrorFreeDailyLimit
+import io.github.eslamasabry.oc.ui.words.res.agentErrorFreeDailyLimitHint
+import io.github.eslamasabry.oc.ui.words.res.agentErrorModelCountryRefused
+import io.github.eslamasabry.oc.ui.words.res.agentErrorModelCountryRefusedHint
+import io.github.eslamasabry.oc.ui.words.res.chatAutomationOrigin
+import io.github.eslamasabry.oc.ui.words.res.chatAutomationOriginRun
 import io.github.eslamasabry.oc.ui.words.res.chatUiRetryingSoon
 import io.github.eslamasabry.oc.ui.words.res.revertReview
 import io.github.eslamasabry.oc.ui.words.res.kitTurnLiveNow
@@ -305,6 +314,9 @@ internal class ReplyActions(
     val onRerunCommand: ((String) -> Unit)? = null,
     /** A cut diff preview's "Changes" opens the conversation's Changes view; null hides the button. */
     val onOpenChanges: (() -> Unit)? = null,
+    val answered: () -> List<io.github.eslamasabry.oc.feature.chat.world.ModelKey> = { emptyList() },
+    val refused: () -> Set<io.github.eslamasabry.oc.feature.chat.world.ModelKey> = { emptySet() },
+    val modelGoneLabel: ((model: String, provider: String) -> String)? = null,
 )
 
 /**
@@ -408,6 +420,17 @@ internal object ListKeys {
 
     fun pending(localId: Long): String = "pending:$localId"
 }
+
+/**
+ * True when a newest-row change should glide smoothly into view rather than land at index 0 on the
+ * same frame: incoming turns smooth-follow, while the person's own pending prompt (owner decision
+ * #25 prompt lift) and an active streaming reply's chunks/closing footer stay glued at index 0.
+ */
+internal fun shouldSmoothFollow(
+    hasPending: Boolean,
+    streamingTail: Boolean,
+    sameStreamingTurn: Boolean,
+): Boolean = !hasPending && !streamingTail && !sameStreamingTurn
 
 /**
  * The P3 transcript: the engine's rows only (kept for `:quality`'s P3 stream test). P12-CHAT-FEEL:
@@ -613,9 +636,19 @@ internal fun ChatTranscriptList(
     }
     // B-CHAT-547 (owner decision O2 = D, 2026-11-24): the running turn's dock status is built without reading the
     // clock (B-CHAT-340: clock ticks recompose only the row that draws a time, never the list).
-    val runTurn = unique.firstOrNull()?.turnId
+    val newestRow = unique.firstOrNull()
+    val runTurn = newestRow?.turnId
     val runWork = runTurn?.let { facts.work[it] }
-    val streaming = unique.firstOrNull().let { it is BlockRow && it.live }
+    val streaming = newestRow is BlockRow && newestRow.live
+    val lastStreamingTurn = remember { arrayOfNulls<String>(1) }
+    val sameStreamingTurn =
+        newestRow != null &&
+            (newestRow is BlockRow || newestRow is FooterRow) &&
+            lastStreamingTurn[0] == newestRow.turnId
+    SideEffect {
+        if (streaming) lastStreamingTurn[0] = newestRow.turnId
+    }
+    val smoothFollow = shouldSmoothFollow(pending.isNotEmpty(), streaming, sameStreamingTurn)
     val onRail = runWork != null && runWork.steps.isNotEmpty() && !streaming
     val liveStyled = LocalKitAppearance.current.style != KitSurfaceStyle.Signal
     val liveUi = if (liveRow) live else null
@@ -654,6 +687,7 @@ internal fun ChatTranscriptList(
         // Reading back to the top of what is loaded brings the earlier messages by itself; the row stays the visible
         // way to them (and the way to try again after a read that failed).
         onReachOldest = if (older != null && !older.loading && older.failure == null) onLoadOlder else null,
+        smoothFollow = smoothFollow,
     ) {
         // The dock's Undo bar takes this room under the newest content. An item, not padding: the list keeps the
         // row the person reads in place by its key, and at the end the newest content rides up with the room.
@@ -1377,14 +1411,23 @@ private fun ChatRow(
                         continues = row.continues,
                     )
             }
-            if (onOpenMenu != null && listWords != null) {
-                KitMessageActions(
-                    label = listWords.messageActions,
-                    onOpen = { onOpenMenu(row.key) },
-                ) {
-                    content()
+            val body: @Composable () -> Unit = {
+                if (onOpenMenu != null && listWords != null) {
+                    KitMessageActions(
+                        label = listWords.messageActions,
+                        onOpen = { onOpenMenu(row.key) },
+                    ) {
+                        content()
+                    }
+                } else content()
+            }
+            val demoOwn = LocalDemoOwnReply.current
+            if (demoOwn != null) {
+                Column {
+                    body()
+                    if (demoOwn.rowKey == row.key) DemoOwnReplyActions(demoOwn)
                 }
-            } else content()
+            } else body()
         }
         is PromptRow ->
             Column {
@@ -1528,20 +1571,29 @@ private fun ChatRow(
                         val stillWorking =
                             facts.live is LiveNoticeUi.Retry ||
                                 facts.work[row.turnId]?.state == WorkLineState.Running
+                        val kind = ReplyFailureKind.of(reason)
+                        // B-169 §2: a lasting limit reads plainly ("{Model} is used up for now").
+                        val limits = LocalLimitSwitchReply.current
+                        val limit = reply?.let { limits?.limitSwitch?.get(row.turnId) }
+                        // Set up at first use: the agent was never set up (omp's first answer); one line, one action.
+                        val setUpReply = LocalAgentSetUpReply.current
+                        val setUp = setUpReply?.needs?.get(row.turnId)
                         // B-AGENT-189: a lapsed sign-in names the agent and says "sign in again". When it is the
                         // cause, that sentence REPLACES "send a message to carry on" (sending cannot work until the
                         // person signs in), and its one button is the only way on.
-                        val limitForSignIn = reply?.let { LocalLimitSwitchReply.current?.limitSwitch?.get(row.turnId) }
-                        val setUpForSignIn = LocalAgentSetUpReply.current?.needs?.get(row.turnId)
                         val signInAgainEarly =
-                            if (
-                                setUpForSignIn == null &&
-                                    limitForSignIn == null &&
-                                    AgentErrorText.signInExpired(reason)
-                            )
+                            if (setUp == null && limit == null && AgentErrorText.signInExpired(reason))
                                 row.providerId?.let { reply?.signInAgainWords?.invoke(it) }
                             else null
-                        if (signInAgainEarly == null)
+                        val goneKey = goneModelKey(row)
+                        val block = ReplyBlock.of(reason)
+                        val blockWords = failedBlockWords(block, row, reply)
+                        val modelGone =
+                            if (blockWords != null) null else modelGoneWords(row, kind, block, goneKey, reply)
+                        // B-523: a known gone model, free daily limit or country refusal already states the block;
+                        // omit "send a message to carry on" so the card does not contradict the primary action.
+                        val omitCarryOn = (modelGone != null || blockWords != null) && setUp == null && limit == null
+                        if (signInAgainEarly == null && (stillWorking || !omitCarryOn))
                             KitQuietLine(
                                 stringResource(
                                     if (stillWorking) Res.string.liveFailedStillWorking
@@ -1551,7 +1603,6 @@ private fun ChatRow(
                                     liveRegion = LiveRegionMode.Polite
                                 },
                             )
-                        val kind = ReplyFailureKind.of(reason)
                         // The server's typed error class reads first (rest-1); the reason text only
                         // drives the generic words when there is no typed class.
                         val typed =
@@ -1559,12 +1610,6 @@ private fun ChatRow(
                                 ?.takeUnless { it == MessageErrorKind.Unknown }
                                 ?.let(listWords.messageError)
                                 ?.takeIf { it.isNotBlank() }
-                        // B-169 §2: a lasting limit reads plainly ("{Model} is used up for now").
-                        val limits = LocalLimitSwitchReply.current
-                        val limit = reply?.let { limits?.limitSwitch?.get(row.turnId) }
-                        // Set up at first use: the agent was never set up (omp's first answer); one line, one action.
-                        val setUpReply = LocalAgentSetUpReply.current
-                        val setUp = setUpReply?.needs?.get(row.turnId)
                         // B-AGENT-189: a lapsed sign-in names the agent and says "sign in again". B-458: once the agent
                         // is signed in again (or for an older turn), the same sentence in the past and no Sign in.
                         val signInTurns = LocalSignInTurnReply.current
@@ -1581,6 +1626,10 @@ private fun ChatRow(
                         else if (limit != null && limits != null) KitQuietLine(limits.words.usedUp(limit.modelName))
                         else if (signInAgain != null)
                             KitQuietLine(signInAgain, modifier = Modifier.testTag("chat-sign-in-again"))
+                        else if (blockWords != null) {
+                            KitQuietLine(blockWords.first)
+                            KitQuietLine(blockWords.second)
+                        } else if (modelGone != null) KitQuietLine(modelGone)
                         else if (typed != null) KitQuietLine(typed)
                         else {
                             val (headline, hint) = agentFailureWords(reason, row.createdMs, reply?.onThisPhone == true)
@@ -1638,13 +1687,7 @@ private fun ChatRow(
                             // Flutter error card: a sign-in, no-credit, wrong-model or full-context
                             // failure always offers the way on (never a dead end).
                             if (reply != null && otherWays) {
-                                val suggestion =
-                                    if (
-                                        row.errorKind == MessageErrorKind.ModelNotFound ||
-                                            kind == ReplyFailureKind.Model
-                                    )
-                                        ErrorRecovery.suggestedModel(reason, reply.models)
-                                    else null
+                                val suggestion = failedModelSuggestion(row, kind, block, goneKey, reply)
                                 val showSignIn =
                                     AgentErrorText.classify(reason)?.offersSignIn == true &&
                                         reply.signInSettingsLabel != null
@@ -1694,7 +1737,7 @@ private fun ChatRow(
                                                                 suggestion.modelId,
                                                             )
                                                         },
-                                                        role = KitButtonRole.Secondary,
+                                                        role = KitButtonRole.Primary,
                                                         modifier = Modifier.testTag("error-action-use-model"),
                                                     )
                                             ErrorFix.ChooseModel ->
@@ -1921,6 +1964,87 @@ internal fun turnGap(row: TranscriptRow, older: TranscriptRow?): Int {
 /** NV: LAYOUT-RULES.md edge-tap: a target keeps 4 dp from the window edge. */
 private const val FOOTER_EDGE_INSET_DP = 4 // NV: LAYOUT-RULES.md edge-tap minimum
 
+private fun goneModelKey(row: FooterRow): io.github.eslamasabry.oc.feature.chat.world.ModelKey? =
+    row.providerId?.takeIf { it.isNotBlank() }?.let { provider ->
+        row.modelId?.takeIf { it.isNotBlank() }?.let { model ->
+            io.github.eslamasabry.oc.feature.chat.world.ModelKey(provider, model)
+        }
+    }
+
+private fun failedModelName(row: FooterRow, reply: ReplyActions?): String? =
+    row.modelId?.takeIf { it.isNotBlank() }?.let { modelId ->
+        val listed =
+            reply?.models?.firstOrNull {
+                it.modelId == modelId && (row.providerId.isNullOrBlank() || it.providerId == row.providerId)
+            }
+        listed?.label?.takeIf { it.isNotBlank() }
+            ?: io.github.eslamasabry.oc.feature.chat.world.ModelNames.fromId(modelId)
+    }
+
+@Composable
+private fun failedBlockWords(
+    block: ReplyBlock?,
+    row: FooterRow,
+    reply: ReplyActions?,
+): Pair<String, String>? =
+    when (block) {
+        ReplyBlock.FreeDailyLimit ->
+            stringResource(Res.string.agentErrorFreeDailyLimit) to
+                stringResource(Res.string.agentErrorFreeDailyLimitHint)
+        ReplyBlock.CountryRefusal ->
+            failedModelName(row, reply)?.let { model ->
+                stringResource(Res.string.agentErrorModelCountryRefused, model) to
+                    stringResource(Res.string.agentErrorModelCountryRefusedHint)
+            }
+        else -> null
+    }
+
+private fun modelGoneWords(
+    row: FooterRow,
+    kind: ReplyFailureKind,
+    block: ReplyBlock?,
+    goneKey: io.github.eslamasabry.oc.feature.chat.world.ModelKey?,
+    reply: ReplyActions?,
+): String? {
+    val format = reply?.modelGoneLabel
+    val isModelError = row.errorKind == MessageErrorKind.ModelNotFound || kind == ReplyFailureKind.Model
+    val modelName = if (block == null && goneKey != null && isModelError) failedModelName(row, reply) else null
+    return if (format == null || goneKey == null || modelName == null) null
+    else {
+        val providerName =
+            reply.models
+                .firstOrNull { it.providerId == goneKey.providerId && it.providerName.isNotBlank() }
+                ?.providerName
+                ?: goneKey.providerId
+        format(modelName, providerName)
+    }
+}
+
+private fun failedModelSuggestion(
+    row: FooterRow,
+    kind: ReplyFailureKind,
+    block: ReplyBlock?,
+    goneKey: io.github.eslamasabry.oc.feature.chat.world.ModelKey?,
+    reply: ReplyActions,
+): io.github.eslamasabry.oc.feature.chat.world.ComposerModel? {
+    val needsModel =
+        row.errorKind == MessageErrorKind.ModelNotFound ||
+            kind == ReplyFailureKind.Model ||
+            block == ReplyBlock.CountryRefusal
+    if (!needsModel) return null
+    val refused = reply.refused()
+    return ErrorRecovery.suggestedModel(row.reason, reply.models)
+        ?.takeUnless {
+            io.github.eslamasabry.oc.feature.chat.world.ModelKey(it.providerId, it.modelId) in refused
+        }
+        ?: io.github.eslamasabry.oc.feature.chat.world.ModelFallback.pick(
+            goneKey,
+            reply.answered(),
+            reply.models,
+            refused,
+        )
+}
+
 /**
  * Plan 09 R13 column (as the kit's reply block): 700 dp cap, the row gap only where the block does
  * not continue.
@@ -2082,10 +2206,18 @@ private fun SentPromptBubble(row: PromptRow) {
         rememberKitSentFiles(
             remember(row.files) { row.files.map { KitSentFile(it.name, it.mime, it.url) } }
         )
+    val origin =
+        row.automationName?.takeIf { it.isNotBlank() }?.let { name ->
+            val run = row.automationRun?.takeIf { it > 0 }
+            if (run != null)
+                stringResource(Res.string.chatAutomationOriginRun, name, Numbers.digits(run.toString()))
+            else stringResource(Res.string.chatAutomationOrigin, name)
+        }
     KitPromptBubble(
         CardAnswerDisplay.text(row.text),
         photos = sent.photos,
         attachments = sent.attachments,
+        origin = origin,
     )
 }
 

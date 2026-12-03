@@ -17,6 +17,7 @@ import io.github.eslamasabry.oc.core.model.VersionControlFile
 import io.github.eslamasabry.oc.core.model.WorkspaceSymbol
 import io.github.eslamasabry.oc.engine.files.FilePaths
 import io.github.eslamasabry.oc.engine.files.FolderListing
+import io.github.eslamasabry.oc.engine.files.ProjectFileOpener
 import io.github.eslamasabry.oc.engine.files.ProjectFiles
 import io.github.eslamasabry.oc.ui.routes.AppNavigator
 import io.github.eslamasabry.oc.ui.routes.FilesPlace
@@ -108,6 +109,12 @@ public data class FolderUi(
     val inConversation: Boolean = true,
     /** The rows are the last ones seen and the server could not be reached to refresh them (status slot). */
     val offline: Boolean = false,
+    /** This phone's own project: a file from phone storage can be copied into this folder. */
+    val canImportFromPhone: Boolean = false,
+    val importing: Boolean = false,
+    /** The name the file just added from the phone got here. */
+    val addedFromPhone: String? = null,
+    val addFromPhoneFailed: Boolean = false,
 ) {
     val name: String
         get() = FilePaths.name(path)
@@ -176,6 +183,11 @@ public interface FolderActions {
     /** Add as reference: the file goes to the draft and the person stays in the list. */
     public fun addReference() {}
 
+    /** Add from phone: pick a file from phone storage and copy it into this folder. */
+    public fun addFromPhone() {}
+
+    public fun dismissPhoneNotice() {}
+
     public fun allowStorage() {}
 
     /** The Phone storage row without access: opens Android's page for it. */
@@ -196,13 +208,15 @@ public interface FolderActions {
  * supersedes an older one.
  */
 @AssistedInject
-public class FolderViewModel(
+// one collaborator (the file opener) added to an existing constructor; splitting it is its own refactor
+public class FolderViewModel @Suppress("LongParameterList") constructor(
     @Assisted private val route: FilesRoute.AnyFolder,
     private val connections: FilesConnections,
     private val nav: AppNavigator,
     private val preferences: Set<FilesReaderPreferences>,
     private val mentions: ComposerMentions,
     private val storageAccess: Set<FilesStorageAccess>,
+    private val opener: ProjectFileOpener,
     lastKnownPorts: Set<FilesLastKnown> = emptySet(),
 ) : ViewModel(), FolderActions {
     private val lastKnown = lastKnownPorts.singleOrNull()
@@ -351,6 +365,7 @@ public class FolderViewModel(
                             lastKnown?.let { port ->
                                 launch { port.keepFolder(route.place.profileId, keptKey, KeptFolder.of(listed.value)) }
                             }
+                            launch { readPhoneImport(mine, gateway) }
                             loadChanges(mine)
                             checkStorage(mine, gateway)
                             readPhoneStorage(mine, gateway)
@@ -636,7 +651,7 @@ public class FolderViewModel(
         closeActions()
         local.update { it.copy(attaching = true, attachNotice = null) }
         viewModelScope.launch {
-            val file = ProjectFiles.open(gateway, node.path)
+            val file = opener.open(gateway, node.path)
             if (!files.isCurrent(gateway)) {
                 local.update { it.copy(attaching = false, attachNotice = FileNotice.AttachFailed) }
                 return@launch
@@ -681,6 +696,30 @@ public class FolderViewModel(
         if (!top) return
         val block = access.phoneStorage(ref)
         if (mine == loads && files.isCurrent(gateway)) local.update { it.copy(phoneStorage = block) }
+    }
+
+    private suspend fun readPhoneImport(mine: Int, gateway: io.github.eslamasabry.oc.core.domain.FileGateway) {
+        val can = ref?.let { connections.phoneTransfer()?.canAdd(it, local.value.path) } == true
+        if (mine == loads && files.isCurrent(gateway)) local.update { it.copy(canImportFromPhone = can) }
+    }
+
+    override fun addFromPhone() {
+        val ref = ref
+        val transfer = connections.phoneTransfer()
+        val wanted = local.value.canImportFromPhone && !local.value.importing
+        if (ref == null || transfer == null || !wanted) return
+        local.update { it.copy(importing = true, addedFromPhone = null, addFromPhoneFailed = false) }
+        viewModelScope.launch {
+            val result = transfer.addFromPhone(ref, local.value.path)
+            val name = (result as? Outcome.Ok<String?>)?.value
+            val failed = result is Outcome.Failed
+            local.update { it.copy(importing = false, addedFromPhone = name, addFromPhoneFailed = failed) }
+            if (name != null) load()
+        }
+    }
+
+    override fun dismissPhoneNotice() {
+        local.update { it.copy(addedFromPhone = null, addFromPhoneFailed = false) }
     }
 
     override fun allowPhoneStorage() {

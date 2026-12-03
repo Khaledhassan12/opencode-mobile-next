@@ -25,7 +25,7 @@ import io.github.eslamasabry.oc.engine.files.FileSaver
 import io.github.eslamasabry.oc.engine.files.PdfDocument
 import io.github.eslamasabry.oc.engine.files.PdfLimits
 import io.github.eslamasabry.oc.engine.files.PdfPages
-import io.github.eslamasabry.oc.engine.files.ProjectFiles
+import io.github.eslamasabry.oc.engine.files.ProjectFileOpener
 import io.github.eslamasabry.oc.engine.files.WifiShare
 import io.github.eslamasabry.oc.engine.media.preview.DelimitedText
 import io.github.eslamasabry.oc.engine.media.preview.StaticSvg
@@ -106,6 +106,8 @@ public data class FileUi(
     val canInstall: Boolean = false,
     /** Save the exact original bytes (B-MEDIA-001), where the platform can. */
     val canSave: Boolean = false,
+    /** This phone's own project holds the file: it can be copied to phone storage without opening it here. */
+    val canSaveLocal: Boolean = false,
     val saving: Boolean = false,
     val attaching: Boolean = false,
     val canAttach: Boolean = false,
@@ -146,6 +148,18 @@ public data class FileUi(
 
     val folder: String
         get() = FilePaths.parent(path)
+
+    /** Save to phone for a file the viewer cannot read: too big, or a kind it cannot show. */
+    val savesUnread: Boolean
+        get() =
+            canSaveLocal &&
+                phase == FilePhase.Failed &&
+                storageBlock == SharedStorageBlock.None &&
+                when (FileReadReason.of(failure, path)) {
+                    FileReadReason.TooBig,
+                    FileReadReason.NotShowable -> true
+                    else -> false
+                }
 }
 
 public interface FileActions {
@@ -198,6 +212,9 @@ public interface FileActions {
     /** Save the original bytes to a place the person picks. */
     public fun save()
 
+    /** Save a file the viewer cannot read, straight from this phone's project. */
+    public fun saveToPhone() {}
+
     public fun shareOnWifi()
 
     public fun stopSharing()
@@ -217,7 +234,8 @@ public interface FileActions {
  * chat's draft and returns to it.
  */
 @AssistedInject
-public class FileViewModel(
+// one collaborator (the file opener) added to an existing constructor; splitting it is its own refactor
+public class FileViewModel @Suppress("LongParameterList") constructor(
     @Assisted private val route: FilesRoute.AnyFile,
     private val connections: FilesConnections,
     private val mentions: ComposerMentions,
@@ -229,6 +247,7 @@ public class FileViewModel(
     private val savers: Set<FileSaver>,
     private val links: FileLinks,
     private val preferences: Set<FilesReaderPreferences>,
+    private val opener: ProjectFileOpener,
     private val storageAccess: Set<SharedStorageAccess> = emptySet(),
     private val phoneFiles: Set<PhoneFiles> = emptySet(),
     lastKnownPorts: Set<FilesLastKnown> = emptySet(),
@@ -395,15 +414,18 @@ public class FileViewModel(
                         return@launch
                     val localFile =
                         ref != null && phoneFiles.singleOrNull()?.available(ref, route.path) == true
+                    val saveLocal =
+                        ref != null && connections.phoneTransfer()?.canSave(ref, route.path) == true
                     if (mine != loads) return@launch
                     local.update {
                         it.copy(
                             canOpenLocal = localFile,
+                            canSaveLocal = saveLocal,
                             canInstall =
                                 localFile && route.path.endsWith(".apk", ignoreCase = true),
                         )
                     }
-                    val opened = ProjectFiles.open(gateway, route.path, route.line)
+                    val opened = opener.open(gateway, route.path, route.line)
                     if (
                         mine != loads ||
                             !files.isCurrent(gateway) ||
@@ -814,6 +836,22 @@ public class FileViewModel(
                         },
                 )
             }
+        }
+    }
+
+    override fun saveToPhone() {
+        val transfer = connections.phoneTransfer()
+        val ref = ref
+        val wanted = local.value.savesUnread && !local.value.saving
+        if (transfer == null || ref == null || !wanted) return
+        local.update { it.copy(saving = true, notice = null) }
+        viewModelScope.launch {
+            val notice =
+                when (val result = transfer.saveToPhone(ref, route.path)) {
+                    is Outcome.Ok -> FileNotice.Saved.takeIf { result.value }
+                    is Outcome.Failed -> FileNotice.SaveFailed
+                }
+            local.update { it.copy(saving = false, notice = notice) }
         }
     }
 

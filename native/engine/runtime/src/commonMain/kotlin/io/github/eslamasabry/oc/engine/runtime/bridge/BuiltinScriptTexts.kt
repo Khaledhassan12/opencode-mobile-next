@@ -204,12 +204,12 @@ public object BuiltinScriptTexts {
         "if ! command -v node >/dev/null 2>&1 || ! command -v npm >/dev/null 2>&1; then\n" +
         "  case \"\$(uname -m)\" in\n" +
         "    aarch64|arm64) node_arch=arm64; " +
-        "node_sha=261af2af250dfd7e9f25cf151d1b2713a0adf8f10a9ad116c4947f68627affe8 ;;\n" +
+        "node_sha=bf65da170e4379961830989f2ae8e56cc537797ff836568da955ea66a267a7fd ;;\n" +
         "    x86_64|amd64) node_arch=x64; " +
-        "node_sha=061ec3e3062115705b56b51fa9cc330ab50d34b6969387d4e4b1a50c6809acc2 ;;\n" +
+        "node_sha=87245483164e626bcc267117435d5642609c53df37a26cc51d9545cc9956b49a ;;\n" +
         "    *) echo \"[oc] Unsupported CPU: \$(uname -m)\" >&2; exit 64 ;;\n" +
         "  esac\n" +
-        "  node_version=v24.22.3\n" +
+        "  node_version=v24.23.0\n" +
         "  echo \"[oc] Installing Node.js \$node_version\"\n" +
         "  curl -fsSL --retry 5 -o /tmp/node.tar.gz \\\n" +
         "    \"https://nodejs.org/dist/\$node_version/node-\$node_version-linux-\$node_arch.tar.gz\"\n" +

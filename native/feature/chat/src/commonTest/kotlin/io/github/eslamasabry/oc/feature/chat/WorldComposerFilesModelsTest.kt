@@ -167,7 +167,11 @@ class WorldComposerFilesModelsTest {
         /** Holds the catalog read back until completed (null answers at once). */
         var catalogGate: kotlinx.coroutines.CompletableDeferred<Unit>? = null
 
+        /** How often the catalog was read. */
+        var catalogReads = 0
+
         override suspend fun catalog(): Outcome<CatalogSnapshot> {
+            catalogReads++
             catalogGate?.await()
             return catalog
         }
@@ -1873,6 +1877,68 @@ class WorldComposerFilesModelsTest {
         assertEquals(listOf("m2"), f.world.models.value.recent.map { it.modelId })
     }
 
+    // ---- OpenCode 2.4: the lists fill after startup (`model.updated` and `provider.updated` are "catalog" hints) ----
+
+    private fun catalogHint() =
+        GatewayEvent.RefreshHint(io.github.eslamasabry.oc.core.domain.events.HintKind("catalog"))
+
+    private suspend fun TestScope.openedWith(vararg models: CatalogModel): Fixture {
+        val f = Fixture(this, selection = ModelRef("prov", "m1"))
+        f.operations.catalog = Outcome.Ok(snapshot(*models))
+        f.operations.defaults = Outcome.Ok(ChatDefaults(ModelRef("prov", "m1"), null))
+        f.switchesModels()
+        f.open()
+        runCurrent()
+        return f
+    }
+
+    @Test
+    fun `B-CHAT-105 an empty startup list fills by itself when the server says its catalog changed`() = runTest {
+        val f = openedWith()
+        assertEquals(emptyList(), f.world.models.value.choices)
+        f.operations.catalog = Outcome.Ok(snapshot(catalogModel("m1"), catalogModel("m2")))
+        f.base.events.emit(catalogHint())
+        runCurrent()
+        val models = f.world.models.value
+        assertEquals(listOf("m1", "m2"), models.choices.map { it.modelId })
+        assertEquals("m1", models.selected?.modelId)
+        assertFalse(models.loading)
+        assertNull(models.failure)
+    }
+
+    @Test
+    fun `B-CHAT-105 catalog changes told during a read cause one more read once it ended`() = runTest {
+        val f = openedWith()
+        val before = f.operations.catalogReads
+        val gate = kotlinx.coroutines.CompletableDeferred<Unit>()
+        f.operations.catalogGate = gate
+        val load = async { f.world.loadModels() }
+        runCurrent()
+        repeat(3) { f.base.events.emit(catalogHint()) }
+        runCurrent()
+        assertEquals(before + 1, f.operations.catalogReads, "no second read beside the one on its way")
+        f.operations.catalogGate = null
+        gate.complete(Unit)
+        load.await()
+        runCurrent()
+        assertEquals(before + 2, f.operations.catalogReads, "the burst shares one read")
+    }
+
+    @Test
+    fun `B-CHAT-105 a catalog refresh nobody asked for that fails keeps the list and says nothing`() = runTest {
+        val f = openedWith(catalogModel("m1"))
+        val before = f.operations.catalogReads
+        f.operations.catalog = Outcome.Failed(Failure.Network(NetworkWhy.Refused))
+        f.base.events.emit(catalogHint())
+        runCurrent()
+        assertEquals(before + 1, f.operations.catalogReads, "the change was followed")
+        val models = f.world.models.value
+        assertEquals(listOf("m1"), models.choices.map { it.modelId })
+        assertEquals("m1", models.selected?.modelId)
+        assertNull(models.failure)
+        assertFalse(models.loading)
+    }
+
     // ---- SEND-STALE: a phone agent's conversation opens at Accepted (one operation); its second message is sent ----
 
     private fun agentSnapshot() =
@@ -1935,6 +2001,91 @@ class WorldComposerFilesModelsTest {
         val seen = secondSendAfter(opensBeforeAccepted = true)
         assertTrue(seen.contains("wire:Hi"), seen.toString())
     }
+
+    @Test
+    fun `B-523-005 an unlisted session model falls back to the provider's first enabled model and rides the send`() =
+        runTest {
+            val f = Fixture(this, selection = ModelRef("prov", "gone"))
+            f.operations.catalog =
+                Outcome.Ok(
+                    snapshot(
+                        catalogModel("m1", enabled = false),
+                        catalogModel("m2", enabled = true),
+                        catalogModel("m3", enabled = true),
+                    )
+                )
+            f.operations.defaults = Outcome.Ok(ChatDefaults(ModelRef("prov", "gone"), null))
+            f.switchesModels()
+            f.open()
+            assertIs<Outcome.Ok<Unit>>(f.world.loadModels())
+            val models = f.world.models.value
+            assertEquals("m2", models.selected?.modelId)
+            assertFalse(models.usesDefault)
+            assertFalse(models.displayOnly)
+            f.world.draftChanged("hi")
+            assertIs<Outcome.Ok<Unit>>(f.world.send("hi"))
+            runCurrent()
+            assertEquals(ModelRef("prov", "m2"), f.base.sentPrompts.single().second.model?.model)
+        }
+
+    @Test
+    fun `B-523-006 an unlisted server default is replaced, while a provider with no listed model stays null`() =
+        runTest {
+            val f = Fixture(this, selection = null)
+            f.operations.catalog =
+                Outcome.Ok(snapshot(catalogModel("m1", enabled = false), catalogModel("m2", enabled = true)))
+            f.operations.defaults = Outcome.Ok(ChatDefaults(ModelRef("prov", "gone"), null))
+            f.switchesModels()
+            f.open()
+            assertIs<Outcome.Ok<Unit>>(f.world.loadModels())
+            val models = f.world.models.value
+            assertEquals("m2", models.selected?.modelId)
+            assertFalse(models.usesDefault)
+            assertFalse(models.displayOnly)
+
+            val stale = Fixture(this, selection = ModelRef("other", "gone"))
+            stale.operations.catalog = Outcome.Ok(snapshot(catalogModel("m2", enabled = true)))
+            stale.operations.defaults = Outcome.Ok(ChatDefaults(null, null))
+            stale.switchesModels()
+            stale.open()
+            assertIs<Outcome.Ok<Unit>>(stale.world.loadModels())
+            assertNull(stale.world.models.value.selected)
+        }
+
+    @Test
+    fun `B-523-010 loadModels records replaced model on stale fallback and clears it on send or selectModel`() =
+        runTest {
+            val f = Fixture(this, selection = ModelRef("prov", "gone"))
+            f.operations.catalog =
+                Outcome.Ok(snapshot(catalogModel("m1", enabled = false), catalogModel("m2", name = "Model Two")))
+            f.operations.defaults = Outcome.Ok(ChatDefaults(ModelRef("prov", "gone"), null))
+            f.switchesModels()
+            f.open()
+            assertIs<Outcome.Ok<Unit>>(f.world.loadModels())
+            assertEquals(
+                io.github.eslamasabry.oc.feature.chat.world.ReplacedModel("Gone", "Model Two"),
+                f.world.models.value.replaced,
+            )
+            f.world.draftChanged("hi")
+            assertIs<Outcome.Ok<Unit>>(f.world.send("hi"))
+            runCurrent()
+            assertNull(f.world.models.value.replaced)
+
+            val byDefault = Fixture(this, selection = null)
+            byDefault.operations.catalog =
+                Outcome.Ok(snapshot(catalogModel("m2", name = "Model Two"), catalogModel("m3", name = "Model Three")))
+            byDefault.operations.defaults = Outcome.Ok(ChatDefaults(ModelRef("prov", "old-free"), null))
+            byDefault.switchesModels()
+            byDefault.open()
+            assertIs<Outcome.Ok<Unit>>(byDefault.world.loadModels())
+            assertEquals(
+                io.github.eslamasabry.oc.feature.chat.world.ReplacedModel("Old Free", "Model Two"),
+                byDefault.world.models.value.replaced,
+            )
+            val m3 = byDefault.world.models.value.choices.first { it.modelId == "m3" }
+            assertIs<Outcome.Ok<Unit>>(byDefault.world.selectModel(m3))
+            assertNull(byDefault.world.models.value.replaced)
+        }
 }
 
 /** The header port's context-usage memory, unused by these tests. */

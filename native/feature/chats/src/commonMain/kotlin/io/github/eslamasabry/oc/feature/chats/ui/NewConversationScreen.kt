@@ -36,6 +36,7 @@ import androidx.lifecycle.compose.LifecycleStartEffect
 import io.github.eslamasabry.oc.core.common.Failure
 import io.github.eslamasabry.oc.core.model.ModelRef
 import io.github.eslamasabry.oc.engine.git.GitLinkRepairResult
+import io.github.eslamasabry.oc.feature.chats.presentation.ClaudeImportFailureStep
 import io.github.eslamasabry.oc.feature.chats.presentation.NewConversationActions
 import io.github.eslamasabry.oc.feature.chats.presentation.NewConversationModel
 import io.github.eslamasabry.oc.feature.chats.presentation.NewConversationSheet
@@ -50,9 +51,9 @@ import io.github.eslamasabry.oc.feature.chats.presentation.PhoneStorageAccess
 import io.github.eslamasabry.oc.feature.chats.presentation.projectPlace
 import io.github.eslamasabry.oc.feature.chats.presentation.NewConversationUi
 import io.github.eslamasabry.oc.feature.chats.presentation.filterNewConversationModels
+import io.github.eslamasabry.oc.feature.chats.presentation.importFailureDetails
 import io.github.eslamasabry.oc.feature.chats.presentation.isStartableAgent
 import io.github.eslamasabry.oc.feature.chats.presentation.newConversationStarters
-import io.github.eslamasabry.oc.ui.design.color.StatusTone
 import io.github.eslamasabry.oc.ui.design.tokens.Space
 import io.github.eslamasabry.oc.ui.design.type.TypeRole
 import io.github.eslamasabry.oc.ui.kit.KitAction
@@ -79,6 +80,8 @@ import io.github.eslamasabry.oc.ui.kit.icon.KitIcons
 import io.github.eslamasabry.oc.ui.kit.input.KitField
 import io.github.eslamasabry.oc.ui.kit.input.KitFieldKind
 import io.github.eslamasabry.oc.ui.kit.input.KitStartBox
+import io.github.eslamasabry.oc.ui.kit.foundation.LocalKitPaneColumn
+import io.github.eslamasabry.oc.ui.routes.LocalRestingBeside
 import io.github.eslamasabry.oc.ui.kit.modal.KitBackGuard
 import io.github.eslamasabry.oc.ui.kit.modal.KitPageOverlay
 import io.github.eslamasabry.oc.ui.kit.modal.KitSheet
@@ -96,6 +99,7 @@ import io.github.eslamasabry.oc.ui.kit.row.KitRowLeading
 import io.github.eslamasabry.oc.ui.kit.row.KitRowTrailing
 import io.github.eslamasabry.oc.ui.kit.row.KitSectionLabel
 import io.github.eslamasabry.oc.ui.kit.row.KitSwitchRow
+import io.github.eslamasabry.oc.ui.kit.state.KitDetailsFold
 import io.github.eslamasabry.oc.ui.kit.state.KitErrorNotice
 import io.github.eslamasabry.oc.ui.kit.state.KitNotice
 import io.github.eslamasabry.oc.ui.kit.action.KitActionBlock
@@ -196,6 +200,9 @@ public fun NewConversationScreen(state: NewConversationUi, actions: NewConversat
     // A page that could not read its server says that, never "the conversation didn't start" (nothing was sent).
     val setupFailed = state.setup == null && state.failure != null
     val failureShown = state.failure != null && !state.deliveryUnconfirmed
+    // #170: any notice or way out under the box joins it in the one scroller, the box capped, so a long prompt never
+    // squashes them to nothing (an unconfirmed send's Discard was out of reach under a full-height box).
+    val noticeBelow = phoneBlocks || state.deliveryUnconfirmed || state.phoneOff || failureShown || state.folderMissing
     // Issue 147: with words typed, Start takes the tap while the page gets ready and starts once it is (the button
     // shows it is working); only with nothing typed does it say what it waits for.
     val keepsTap = preparing && state.text.isNotBlank() && !state.phoneOff
@@ -222,7 +229,13 @@ public fun NewConversationScreen(state: NewConversationUi, actions: NewConversat
             state.text.isBlank() -> stringResource(Res.string.chatsNewBuildPrompt)
             else -> null
         }
-    KitBackGuard(enabled = state.sheet == null && state.profile != null, onBack = actions::back)
+    // Big screens: beside the conversation list this page sits at the pane's start; resting there (nothing chosen in
+    // the list) it is not on the back stack, so it has nothing to close to and Back leaves as Home does.
+    val beside = LocalKitPaneColumn.current != null
+    val resting = LocalRestingBeside.current
+    // What this page opens while it rests beside the list opens beside the list (it is not the navigator's top).
+    LaunchedEffect(resting) { actions.restingBeside(resting) }
+    KitBackGuard(enabled = !resting && state.sheet == null && state.profile != null, onBack = actions::back)
     KitSheetHost(Modifier.fillMaxSize()) {
         KitScreen(
             topBar = {
@@ -241,13 +254,14 @@ public fun NewConversationScreen(state: NewConversationUi, actions: NewConversat
                                 )
                             }
                         },
-                    centred = true,
-                    exit = KitTopBarExit.Close,
+                    // Beside the list the title starts where the box starts.
+                    centred = !beside,
+                    exit = if (resting) KitTopBarExit.None else KitTopBarExit.Close,
                     exitLabel = stringResource(Res.string.kitSheetClose),
                     onExit = actions::back,
                 )
             },
-            width = KitScreenWidth.Reading,
+            width = if (beside) KitScreenWidth.List else KitScreenWidth.Reading,
             loading = state.busy,
             loadingLabel = if (preparing) gettingReady else working,
             bottom = {
@@ -351,7 +365,8 @@ public fun NewConversationScreen(state: NewConversationUi, actions: NewConversat
                             enabled = enabled,
                             minLines = 2,
                             // B-098: not while a sheet is open; coming back from agent setup re-ran this and the keyboard covered the sheet.
-                            autofocus = (!state.busy || preparing) && state.sheet == null,
+                            // Resting beside the list it waits for a tap: no keyboard over the tablet by itself.
+                            autofocus = !resting && (!state.busy || preparing) && state.sheet == null,
                             onTextChanged = {
                                 reported = it
                                 actions.draftChanged(it)
@@ -371,12 +386,12 @@ public fun NewConversationScreen(state: NewConversationUi, actions: NewConversat
                             },
                         )
                     }
-                    if (!phoneBlocks) startBox()
+                    if (!noticeBelow) startBox()
                     Column(
                         Modifier.weight(1f).verticalScroll(kitPageScrollState()),
                         verticalArrangement = Arrangement.spacedBy(Space.S3.dp),
                     ) {
-                    if (phoneBlocks) Box(Modifier.heightIn(max = NOTICE_BOX_MAX_DP.dp)) { startBox() }
+                    if (noticeBelow) Box(Modifier.heightIn(max = NOTICE_BOX_MAX_DP.dp)) { startBox() }
                     // Ways to start fill the empty prompt; nothing is sent until Start.
                     KitReveal(
                         visible =
@@ -1131,13 +1146,50 @@ private fun unconfirmedWords(state: NewConversationUi): String =
 private fun importFolder(directory: String): String =
     directory.trimEnd('/').substringAfterLast('/').ifEmpty { directory }
 
+/** The agent whose conversations the import page lists; a product name, the same in every language. */
+private const val CLAUDE_CODE = "Claude Code"
+
+/** Why the conversations failed, raw under Details; a failure without words still leaves its step to copy. */
+@Composable
+private fun ImportFailureFold(step: ClaudeImportFailureStep, failure: Failure?) {
+    val reason = remember(step, failure) { importFailureDetails(step, failure) }
+    KitDetailsFold(
+        label = stringResource(Res.string.kitDetails),
+        copyLabel = stringResource(Res.string.kitCopyAll),
+        text = reason,
+        modifier = Modifier.padding(horizontal = LocalKitTokens.current.gutter.dp),
+    )
+}
+
+@Composable
+private fun ImportFailureNotice(
+    step: ClaudeImportFailureStep,
+    failure: Failure?,
+    retryList: () -> Unit,
+) {
+    val listReadFailed = step == ClaudeImportFailureStep.List
+    val details = remember(step, failure) { importFailureDetails(step, failure) }
+    KitErrorNotice(
+        message =
+            if (listReadFailed) stringResource(Res.string.agentsConversationsNotLoaded, CLAUDE_CODE)
+            else stringResource(Res.string.claudeImportFailed),
+        modifier = Modifier.padding(horizontal = LocalKitTokens.current.gutter.dp),
+        failure = failure,
+        details = details,
+        detailsLabel = stringResource(Res.string.kitDetails),
+        copyLabel = stringResource(Res.string.kitCopyAll),
+        retry = KitLineAction(stringResource(Res.string.commonRetry), retryList).takeIf { listReadFailed },
+    )
+    Spacer(Modifier.height(Space.S3.dp))
+}
+
 @Composable
 internal fun ClaudeImportBody(state: NewConversationUi, actions: NewConversationActions) {
     val found = state.imports
-    if (state.importFailed && found == null && !state.importBusy) {
+    if (state.importLoadFailedFullPage) {
         KitStateView(
             kind = KitStateKind.Error,
-            title = stringResource(Res.string.claudeImportLoadFailedTitle),
+            title = stringResource(Res.string.agentsConversationsNotLoaded, CLAUDE_CODE),
             body = stringResource(Res.string.claudeImportLoadFailedBody),
             primary =
                 KitAction(
@@ -1145,6 +1197,7 @@ internal fun ClaudeImportBody(state: NewConversationUi, actions: NewConversation
                     { actions.sheet(NewConversationSheet.Import) },
                 ),
         )
+        ImportFailureFold(ClaudeImportFailureStep.List, state.importFailure)
         return
     }
     if (found == null) {
@@ -1167,12 +1220,9 @@ internal fun ClaudeImportBody(state: NewConversationUi, actions: NewConversation
     )
     Spacer(Modifier.height(Space.S3.dp))
     if (state.importFailed) {
-        KitNotice(
-            stringResource(Res.string.claudeImportFailed),
-            tone = StatusTone.Failure,
-            modifier = Modifier.padding(horizontal = LocalKitTokens.current.gutter.dp),
-        )
-        Spacer(Modifier.height(Space.S3.dp))
+        ImportFailureNotice(state.resolvedImportFailureStep, state.importFailure) {
+            actions.sheet(NewConversationSheet.Import)
+        }
     }
     KitRowGroup(leadingTiles = true) {
         found.items.forEach { item ->
@@ -1399,5 +1449,5 @@ private fun phoneFolderDoneWords(state: NewConversationUi): String? {
 /** The start box's tallest height while a blocking notice shares its scroller; longer words scroll inside it. */
 private const val NOTICE_BOX_MAX_DP = 220
 
-/** Lines the phone-storage row's explanation may take: it says what the access gives, so it is never cut. */
-internal const val PHONE_STORAGE_LINES = 3
+/** The phone-storage row says what the access gives and what a tap opens, so it takes every line it needs. */
+internal const val PHONE_STORAGE_LINES = Int.MAX_VALUE
