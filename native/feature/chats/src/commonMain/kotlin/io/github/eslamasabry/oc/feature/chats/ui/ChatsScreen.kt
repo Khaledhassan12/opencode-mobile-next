@@ -1,5 +1,6 @@
 package io.github.eslamasabry.oc.feature.chats.ui
 
+import io.github.eslamasabry.oc.engine.diagnostics.perf.debug.PerfDebug
 import io.github.eslamasabry.oc.ui.kit.frame.KitReportPageScroll
 import io.github.eslamasabry.oc.ui.kit.frame.kitScreenChromePadding
 import io.github.eslamasabry.oc.ui.kit.frame.KitScreenEdges
@@ -156,6 +157,8 @@ import io.github.eslamasabry.oc.ui.kit.wait.KitWaitMarkHere
 import io.github.eslamasabry.oc.feature.chats.presentation.HomeDownloadSizes
 import io.github.eslamasabry.oc.feature.chats.presentation.HomeHeldAgents
 import io.github.eslamasabry.oc.ui.kit.status.KitStatusKind
+import io.github.eslamasabry.oc.ui.kit.state.kitGroundBackdrop
+import io.github.eslamasabry.oc.ui.words.res.agentUpdatesButtonUpdate
 import io.github.eslamasabry.oc.ui.words.res.commonRetry
 import io.github.eslamasabry.oc.ui.words.res.phoneDownloadAgentsMore
 import io.github.eslamasabry.oc.ui.words.res.phoneDownloadAgentsMore__eq1
@@ -261,6 +264,9 @@ import org.jetbrains.compose.resources.pluralStringResource
 import org.jetbrains.compose.resources.stringResource
 import io.github.eslamasabry.oc.ui.words.res.agentPersonaOtherName
 import io.github.eslamasabry.oc.ui.words.res.workspaceDismissNotice
+import io.github.eslamasabry.oc.ui.words.res.homeNewBlockedOpening
+import io.github.eslamasabry.oc.ui.words.res.homeNewWaitingCancel
+import io.github.eslamasabry.oc.ui.words.res.homeNewWaitingOpening
 import androidx.compose.foundation.lazy.LazyItemScope
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -306,6 +312,16 @@ public fun ChatsScreen(
     // skeleton or a filter that matched nothing had no way to start at all). A + tapped before the server is open is
     // answered by the home's "still opening" notice, so it never has to hide.
     val footBar = HomeFootBarRules.shown(state.phase)
+    // The light runs round the + only while a New conversation tap is kept for a server that is still opening (the
+    // status line names the wait, the same condition): the conversation is being prepared and opens by itself. It
+    // fades out the moment that ends: opened, cancelled, refused or the bounded wait spent. A failure never glows.
+    // The foot bar's + and the wide screen's lone + glow alike.
+    val newLight =
+        state.newWaiting && !state.newBlocked && state.home.opening?.phase != ChatsOpeningPhase.Failed
+    // A New conversation tap while the server still opens is answered by a notice pinned over the top of the list
+    // (below): as a plain list item it scrolled away with the list. The failure card stays in the list.
+    val newOpening =
+        state.home.opening?.takeIf { (state.newBlocked || state.newWaiting) && it.phase != ChatsOpeningPhase.Failed }
     // Big screens: the page open beside this list. With New conversation itself beside it, the + is not shown a second
     // time (one name, one place); beside any page the empty state is one quiet line, the page beside already invites.
     val openBeside = LocalOpenBeside.current
@@ -385,7 +401,12 @@ public fun ChatsScreen(
                 if (newBeside) null
                 else ({
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                        KitFab(stringResource(Res.string.chatsHomeNewChat), KitIcons.add, actions::newConversation)
+                        KitFab(
+                            stringResource(Res.string.chatsHomeNewChat),
+                            KitIcons.add,
+                            actions::newConversation,
+                            light = newLight,
+                        )
                     }
                 })
             }
@@ -399,13 +420,7 @@ public fun ChatsScreen(
                     fabIcon = KitIcons.add,
                     onFab = actions::newConversation,
                     fabVisible = !newBeside,
-                    // The light runs round the + only while a New conversation tap is kept for a server that is still
-                    // opening (the notice above names the wait, the same condition): the conversation is being
-                    // prepared and opens by itself. It fades out the moment that ends: opened, cancelled, refused or
-                    // the bounded wait spent. A failure never glows.
-                    fabLight =
-                        state.newWaiting && !state.newBlocked &&
-                            state.home.opening?.phase != ChatsOpeningPhase.Failed,
+                    fabLight = newLight,
                 )
             }),
         status =
@@ -438,14 +453,20 @@ public fun ChatsScreen(
             // frame's chrome room keeps the last row above it at rest.
             contentPadding = PaddingValues(bottom = kitScreenChromePadding().calculateBottomPadding() + if ((state.phase == ChatsPhase.Empty || state.phase == ChatsPhase.NotRead || state.phase == ChatsPhase.NoMatch) && state.home.opening == null) 0.dp else Space.S4.dp),
         ) {
+            // The answer to a + tapped while the server still opens: pinned over the top of the list on the page's own
+            // ground, so it stays in sight however far the list is scrolled and moves with the list's own scrolling,
+            // never with the title and chips above it (a status line folding in jumped them at reduced motion).
+            newOpening?.let { opening ->
+                @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+                stickyHeader(key = "new-blocked", contentType = "new-blocked") {
+                    Box(Modifier.fillMaxWidth().kitGroundBackdrop()) {
+                        NewConversationBlocked(opening, actions, waiting = state.newWaiting && !state.newBlocked)
+                    }
+                }
+            }
             // The saved rows draw as the normal list (the view model puts them in the feed); only a failure adds its card.
             state.home.opening?.takeIf { it.phase == ChatsOpeningPhase.Failed }?.let { opening ->
                 item(key = "opening-status", contentType = "opening-status") { Box(kitItemMotion()) { OpeningStatus(opening, actions, blocked = state.newBlocked) } }
-            }
-            state.home.opening?.takeIf { (state.newBlocked || state.newWaiting) && it.phase != ChatsOpeningPhase.Failed }?.let { opening ->
-                item(key = "new-blocked", contentType = "new-blocked") {
-                    Box(kitItemMotion()) { NewConversationBlocked(opening, actions, waiting = state.newWaiting && !state.newBlocked) }
-                }
             }
             replyOffer?.takeIf { shownNotice == HomeNoticeKind.ReplyOffer }?.let { offer -> item(key = "reply-notification-offer", contentType = "reply-notification-offer") { Box(kitItemMotion()) { offer() } } }
             state.brief?.let { brief -> item(key = "brief", contentType = "brief") { Box(kitItemMotion()) { BriefBlock(brief, rowWords, mask, actions, state) } } }
@@ -666,6 +687,8 @@ public fun ChatsScreen(
                     val recent = shownRecent.filterNot { it.key in briefKeys }
                     if (rightNow.isNotEmpty())
                         item(key = "right-now", contentType = "right-now") {
+                            // The developer recorder (oc.dev.perfDebug) counts this panel's compositions.
+                            PerfDebug.recomposed("chats.rightNow")
                             Box(kitItemMotion()) {
                                 // P69: the panel is built afresh when the last answers in it go, so it never keeps
                                 // their height (seen: a 55 dp empty band after Allow once).
@@ -683,6 +706,7 @@ public fun ChatsScreen(
                         }
                     if (recent.isNotEmpty())
                         item(key = "recent", contentType = "recent") {
+                            PerfDebug.recomposed("chats.recent")
                             Box(kitItemMotion()) {
                                 KitRowPanel(
                                     label = stringResource(Res.string.chatsHomeRecent),
@@ -905,8 +929,9 @@ private fun ConnectionStatusPill(
 
 @Composable
 private fun Filters(state: ChatsUi, actions: ChatsActions, bleed: Boolean = false) {
-    // Never rests with a chip cut by the edge ("All connections" at 360 dp): it settles on a whole chip, with an end fade.
-    KitFilterChips(bleed = bleed, restWhole = true) {
+    // At 360 dp the last chip peeks under the end fade and the line scrolls sideways, like every other filter line
+    // (owner's lead, 2026-12-04): never an opaque "+N" pill that hides which filters there are.
+    KitFilterChips(bleed = bleed) {
         HomeFilterChips(state, actions)
         val runningNow = state.runningShown
         KitChip(
@@ -1583,12 +1608,17 @@ private fun homeMegabytes(mb: Int): String = "$mb\u00A0MB"
 @Composable
 private fun HomeDownloadAsk(kind: HomeDownloadKind?, shown: HomeDownloadFact?, actions: ChatsActions) {
     val fact = shown?.takeIf { it.kind == kind }
+    val agents = fact?.moreAgents?.let { held ->
+        pluralStringResource(Res.plurals.agentUpdatesButtonUpdate, held.count, held.count)
+    }
     KitConfirm(
         spec =
             kind?.let {
                 KitConfirmSpec(
                     title =
-                        stringResource(Res.string.phoneDownloadAskTitle, fact?.megabytes ?: HomeDownloadSizes.of(it)),
+                        stringResource(
+                            Res.string.phoneDownloadAskTitle, fact?.consentMegabytes ?: HomeDownloadSizes.of(it),
+                        ),
                     body =
                         stringResource(
                             when {
@@ -1597,7 +1627,7 @@ private fun HomeDownloadAsk(kind: HomeDownloadKind?, shown: HomeDownloadFact?, a
                                 it == HomeDownloadKind.OpenCode -> Res.string.phoneDownloadAskBodyOpenCode
                                 else -> Res.string.phoneDownloadAskBodyHelper
                             }
-                        ),
+                        ) + agents?.let { "\n\n$it" }.orEmpty(),
                     confirmLabel = stringResource(Res.string.phoneDownloadAskNow),
                     kind = KitConfirmKind.Neutral,
                     cancelLabel = stringResource(Res.string.phoneDownloadAskWait),
@@ -1617,3 +1647,35 @@ internal fun homeStageWords(stage: io.github.eslamasabry.oc.feature.chats.presen
         // named() folds the agents' warm-up into the helper's name, so this is never reached for it.
         io.github.eslamasabry.oc.feature.chats.presentation.HomeStage.Agents -> Res.string.stageStartingHelper
     }
+
+/**
+ * The words of [NewConversationBlocked], as the home's one status line under the bar, so the answer to a tapped +
+ * stays on screen however far the list is scrolled. A kept tap is a wait (the working mark, Cancel drops it); a tap
+ * that was not kept is a notice the person dismisses.
+ */
+@Composable
+internal fun newConversationStatus(
+    opening: io.github.eslamasabry.oc.feature.chats.presentation.ChatsOpeningUi,
+    actions: ChatsActions,
+    waiting: Boolean,
+): KitStatus =
+    if (waiting)
+        KitStatus(
+            kind = KitStatusKind.Work,
+            message = stringResource(Res.string.homeNewWaitingOpening, openingNameShown(opening)),
+            id = NEW_CONVERSATION_STATUS_ID,
+            tone = StatusTone.Neutral,
+            action = KitLineAction(stringResource(Res.string.homeNewWaitingCancel), actions::dismissNewBlocked),
+            working = true,
+        )
+    else
+        KitStatus(
+            kind = KitStatusKind.Info,
+            message = stringResource(Res.string.homeNewBlockedOpening, openingErrorNameShown(opening)),
+            id = NEW_CONVERSATION_STATUS_ID,
+            tone = StatusTone.Neutral,
+            onDismiss = actions::dismissNewBlocked,
+            dismissLabel = stringResource(Res.string.workspaceDismissNotice),
+        )
+
+private const val NEW_CONVERSATION_STATUS_ID = "new-conversation:opening"
